@@ -13,6 +13,19 @@ export interface FindOptions {
   limit?: number;
   /** Matching entries to skip in traversal order. */
   offset?: number;
+  /**
+   * Glob patterns whose matches are omitted from the results.
+   * Matched against each candidate's path relative to the search
+   * directory, exactly like the inclusion `pattern`, and using the
+   * same glob dialect (`*`, `**`, `**\/`, `?`).
+   *
+   * Exclusion takes precedence over inclusion: an entry that matches
+   * both is omitted. When an excluded entry is a directory its whole
+   * subtree is pruned: the walker neither yields it nor descends into
+   * it, so the store is never queried for its children. Empty
+   * pattern strings are ignored, so `exclude: [""]` excludes nothing.
+   */
+  exclude?: string[];
 }
 
 interface ChildRow {
@@ -26,6 +39,7 @@ interface WalkStart {
   path: string;
   prefix: string;
   regex: RegExp | undefined;
+  exclude: RegExp[];
 }
 
 const CHILD_PAGE_SIZE = 128;
@@ -36,7 +50,7 @@ export function find(
   pattern?: string,
   options: FindOptions = {},
 ): WorkspaceFoundEntry[] {
-  const start = prepareWalk(db, directory, pattern);
+  const start = prepareWalk(db, directory, pattern, options.exclude);
   const limit = options.limit ?? Number.MAX_SAFE_INTEGER;
   if (!Number.isSafeInteger(limit) || limit < 0) {
     throw new TypeError("find limit must be a non-negative safe integer");
@@ -49,7 +63,7 @@ export function find(
 
   const out: WorkspaceFoundEntry[] = [];
   let seen = 0;
-  for (const entry of walk(db, start.inode, start.path, start.prefix, start.regex)) {
+  for (const entry of walk(db, start.inode, start.path, start.prefix, start.regex, start.exclude)) {
     if (seen >= offset) {
       out.push(entry);
       if (out.length >= limit) break;
@@ -64,11 +78,16 @@ export function* iterateFoundEntries(
   directory: string,
   pattern?: string,
 ): IterableIterator<WorkspaceFoundEntry> {
-  const start = prepareWalk(db, directory, pattern);
-  yield* walk(db, start.inode, start.path, start.prefix, start.regex);
+  const start = prepareWalk(db, directory, pattern, undefined);
+  yield* walk(db, start.inode, start.path, start.prefix, start.regex, start.exclude);
 }
 
-function prepareWalk(db: Database, directory: string, pattern: string | undefined): WalkStart {
+function prepareWalk(
+  db: Database,
+  directory: string,
+  pattern: string | undefined,
+  exclude: readonly string[] | undefined,
+): WalkStart {
   const { path: canonical } = canonicalizePath(directory);
   const node = resolveInode(db, canonical);
   if (node === null) {
@@ -87,6 +106,7 @@ function prepareWalk(db: Database, directory: string, pattern: string | undefine
     path: canonical,
     prefix: canonical === "/" ? "/" : `${canonical}/`,
     regex,
+    exclude: compileExcludes(exclude),
   };
 }
 
@@ -96,6 +116,7 @@ function* walk(
   parentPath: string,
   prefix: string,
   regex: RegExp | undefined,
+  exclude: RegExp[],
 ): IterableIterator<WorkspaceFoundEntry> {
   let afterName = "";
   while (true) {
@@ -105,11 +126,15 @@ function* walk(
     for (const child of children) {
       const childPath = parentPath === "/" ? `/${child.name}` : `${parentPath}/${child.name}`;
       const relativePath = childPath.slice(prefix.length);
+      // Exclusion wins over inclusion. For a directory this prunes the
+      // entire subtree: we skip the entry and never recurse, so no
+      // child query is issued for it or anything beneath it.
+      if (isExcluded(exclude, relativePath)) continue;
       if (regex === undefined || regex.test(relativePath)) {
         yield { path: childPath, type: child.type };
       }
       if (child.type === "dir") {
-        yield* walk(db, child.child_inode, childPath, prefix, regex);
+        yield* walk(db, child.child_inode, childPath, prefix, regex, exclude);
       }
     }
 
@@ -130,6 +155,26 @@ function readChildren(db: Database, parentInode: number, afterName: string): Chi
     afterName,
     CHILD_PAGE_SIZE,
   );
+}
+
+function compileExcludes(exclude: readonly string[] | undefined): RegExp[] {
+  if (exclude === undefined) return [];
+  const out: RegExp[] = [];
+  for (const glob of exclude) {
+    // Skip empty patterns: compiled they become `^$`, which matches no
+    // real relative path, so keeping them would only waste a test per
+    // entry. Treating an empty entry as "exclude nothing" is also the
+    // least surprising behavior.
+    if (glob.length > 0) out.push(compileGlob(glob));
+  }
+  return out;
+}
+
+function isExcluded(exclude: RegExp[], relativePath: string): boolean {
+  for (const regex of exclude) {
+    if (regex.test(relativePath)) return true;
+  }
+  return false;
 }
 
 // Compile a simple glob into a regex. Supported:

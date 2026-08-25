@@ -36,7 +36,7 @@ export interface WorkspaceLike {
     find(
       directory: string,
       pattern?: string,
-      options?: { limit?: number; offset?: number },
+      options?: { limit?: number; offset?: number; exclude?: string[] },
     ): Promise<Array<{ path: string; type: "file" | "dir" }>>;
     grep(
       pattern: string,

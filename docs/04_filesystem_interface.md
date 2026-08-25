@@ -212,6 +212,7 @@ find(
   options?: {
     limit?: number;
     offset?: number;
+    exclude?: string[];        // globs to omit; excluded dirs are pruned
   },
 ): Promise<Array<{ path; type: "file" | "dir" }>>
 ```
@@ -225,12 +226,26 @@ its absolute path — so `**/*.ts` under `/workspace/src` matches
 The glob supports `*`, `**`, `**/`, and `?`. Character classes and
 brace expansions are matched literally.
 
+Each `exclude` glob is matched the same way, against the relative path
+and using the same dialect. Exclusion takes precedence over the
+inclusion `pattern`: an entry matching both is omitted. When an
+excluded entry is a directory its whole subtree is **pruned** — the
+walk neither returns it nor descends into it, so the store is never
+queried for its children. This is what makes excluding `node_modules`
+or `.git` cheap rather than a post-filter over a full traversal. Empty
+pattern strings are ignored.
+
 ```ts
 // Every TypeScript file in the project.
 const ts = await fs.find("/workspace/src", "**/*.ts");
 
 // Everything under a directory (no pattern).
 const all = await fs.find("/workspace/notes");
+
+// Every source file, skipping dependency and VCS trees.
+const src = await fs.find("/workspace", "**/*.ts", {
+  exclude: ["**/node_modules", "**/.git", "**/dist"],
+});
 ```
 
 ### `ls`
